@@ -5,18 +5,18 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": "^22.19.0 || ^24.0.0 || >=26.0.0"
   },
   "scripts": {
     "build": "tsc --noEmit",
     "check": "npm run typecheck && npm run lint",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "test": "vitest run",
-    "test:unit": "vitest run --project=unit",
-    "test:live": "vitest run --project=live",
-    "test:live-credentialed": "vitest run --project=live-credentialed",
-    "test:worker": "vitest run --project=worker",
+    "test": "vitest run tests/unit tests/worker/http.test.ts tests/worker/bot.test.ts",
+    "test:unit": "vitest run tests/unit",
+    "test:live": "vitest run tests/integration",
+    "test:live-credentialed": "vitest run tests/worker/live-download.credentialed.test.ts",
+    "test:worker": "vitest run tests/worker/http.test.ts tests/worker/bot.test.ts",
     "dev": "wrangler dev",
     "dev:poc": "wrangler dev -c poc/wrangler.jsonc",
     "deploy": "wrangler deploy",

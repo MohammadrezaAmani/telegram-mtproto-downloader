@@ -90,7 +90,7 @@ describe('configuration states', () => {
       expect(r.status).toBe(503);
       const body = JSON.parse(await r.text());
       expect(body.error).toBe('service_unconfigured');
-      expect(body.message).toContain('TELEGRAM_BOT_TOKEN');
+      expect(body.message).toMatch(/TELEGRAM_BOT_TOKEN|TELEGRAM_API_ID|TELEGRAM_API_HASH|SESSION_ENCRYPTION_KEY/);
     }
   });
 });

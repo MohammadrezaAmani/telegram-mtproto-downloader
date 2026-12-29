@@ -9,6 +9,7 @@ export default defineConfig({
       // bindings and real `cloudflare:sockets` TCP. Secrets for credentialed
       // tests come from .dev.vars (never committed).
       wrangler: { configPath: './wrangler.jsonc' },
+      miniflare: { compatibilityFlags: ['nodejs_compat'] },
     }),
   ],
   test: {

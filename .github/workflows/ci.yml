@@ -4,54 +4,35 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Run the live Telegram handshake tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  ci:
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run deploy:dry
 
-      - name: Generate wrangler types
-        run: npx wrangler types
-
-      - name: Type check
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Unit + worker tests (real workerd runtime)
-        run: npx vitest run tests/unit tests/worker/http.test.ts tests/integration/01-handshake.live.test.ts
-
-      - name: Live MTProto handshake gate (production Telegram DCs, no credentials needed)
-        run: npx vitest run tests/integration/01-handshake.live.test.ts
-
-      - name: Credentialed live tests (bot login + real downloads)
-        if: ${{ env.TELEGRAM_BOT_TOKEN != '' }}
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: |
-          cat > .dev.vars <<EOF
-          TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN"
-          TELEGRAM_API_ID="$TELEGRAM_API_ID"
-          TELEGRAM_API_HASH="$TELEGRAM_API_HASH"
-          SESSION_ENCRYPTION_KEY="${{ secrets.SESSION_ENCRYPTION_KEY }}"
-          TEST_FILE_ID_1MB="${{ secrets.TEST_FILE_ID_1MB }}"
-          TEST_FILE_ID_20MB="${{ secrets.TEST_FILE_ID_20MB }}"
-          TEST_FILE_ID_100MB="${{ secrets.TEST_FILE_ID_100MB }}"
-          EOF
-          npx vitest run tests/worker/live-download.credentialed.test.ts
-
-      - name: Build check (wrangler dry run)
-        run: npm run deploy:dry
+      - name: Test live Telegram connectivity
+        if: github.event_name == 'workflow_dispatch' && inputs.live
+        run: npm run test:live
