@@ -1,0 +1,20 @@
+# Copy to .dev.vars (NEVER commit .dev.vars) and fill in real values.
+# .dev.vars is read by `wrangler dev` and by the Vitest workers plugin.
+
+TELEGRAM_BOT_TOKEN="1234567890:AAE...from-@BotFather"
+TELEGRAM_API_ID="1234567"
+TELEGRAM_API_HASH="0123456789abcdef0123456789abcdef"
+# generate with: node scripts/gen-session-key.mjs
+SESSION_ENCRYPTION_KEY="base64-of-32-random-bytes=="
+
+# Optional: enable /diagnostics (requires the token in requests)
+DIAGNOSTICS_TOKEN="random-secret-for-diagnostics"
+
+# Optional: fixtures for credentialed live tests (see scripts/make-fixtures.mjs)
+# TEST_FILE_ID_1MB="..."
+# TEST_FILE_ID_20MB="..."
+# TEST_FILE_ID_100MB="..."
+
+# Webhook secret for the uploader bot (Telegram echoes it on every update).
+# Generate with: openssl rand -hex 32
+TELEGRAM_WEBHOOK_SECRET="0123456789abcdef0123456789abcdef"

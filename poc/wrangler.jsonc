@@ -1,0 +1,11 @@
+// Standalone PoC worker — the §3 feasibility gate deployed to real
+// Cloudflare. Secrets (set with wrangler secret put):
+//   TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID, TELEGRAM_API_HASH, POC_FILE_ID
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "telegram-mtproto-poc",
+  "main": "worker.ts",
+  "compatibility_date": "2026-06-01",
+  "limits": { "cpu_ms": 300000 },
+  "observability": { "enabled": true }
+}
