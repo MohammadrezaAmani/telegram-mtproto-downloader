@@ -1,400 +1,201 @@
-# Telegram MTProto File Downloader — serverless, Cloudflare Workers only
+# Telegram MTProto Downloader
 
-A production-quality Telegram file downloader with one public interface:
+A Telegram bot and HTTP file downloader that run on Cloudflare Workers. Send the bot a file and it replies with a link. When someone opens that link, the Worker streams the file from Telegram over MTProto.
 
-```
-GET https://dl.example.com/<FILE_ID>
-HEAD https://dl.example.com/<FILE_ID>
-```
+The bot runs as a Cloudflare webhook. Your computer is needed only for development and deployment. In production, Cloudflare handles the bot replies, the Telegram connection, and the download traffic.
 
-You paste a **Bot API `file_id`** in the path; the service authenticates to
-Telegram over **raw MTProto 2.0** (not the Bot API HTTP download endpoint),
-finds the file, and streams it — with full HTTP Range support, bounded memory,
-and no servers of your own anywhere.
+## What it supports
 
-No VPS. No Docker. No self-hosted Bot API server. No user account, phone
-number, or interactive login — the only credential is a **Bot Token** plus your
-app's `api_id`/`api_hash`. The user of the URL never provides anything but the
-`file_id`: no token, no DC id, no chat id, no message id.
+- Documents, photos, videos, animations, audio files, voice messages, video notes, and stickers.
+- Bot API `file_id` links for files available to the same bot.
+- Full downloads, metadata with `HEAD`, and resumable downloads with a single HTTP byte range.
+- Large files above the hosted Bot API `getFile` download limit, up to the configured ceiling of 4,000 MiB by default.
+- An optional diagnostics endpoint and per-IP rate limits.
 
-> Architecture, protocol research, and every design decision are documented in
-> [RESEARCH.md](./RESEARCH.md). Read it first if you want to know *why*
-> anything here is the way it is.
+The deployed configuration uses SQLite-backed Durable Objects and Cloudflare's default CPU budgets. Large responses are streamed through separate Durable Object requests of up to 128 MiB. Real-world throughput depends on Telegram and the Workers plan. Telegram CDN redirects, encrypted or secret-chat files, generated URL locations, and multipart ranges are unsupported.
 
----
+## How it works
 
-## How it works (architecture)
+```text
+Send a file in Telegram
+  Telegram Bot API -> POST /webhook -> reply with an HTTPS download link
 
-```
-           ┌────────────────────────────────────────────────┐
- client ──▶│ Cloudflare Worker (edge)                     │
-           │  • validates/decodes the Bot API file_id      │
-           │  • Range parsing, headers, rate-limit check   │
-           │  • size cache, streaming pass-through        │
-           └───────┬────────────────────────┬──────────────┘
-                   │ DO RPC                 │ DO RPC
-           ┌───────▼───────────┐    ┌───────▼──────────┐
-           │ RateLimiter DO    │    │ TelegramSession │
-           │ (per-IP buckets) │    │ Manager DO      │
-           └───────────────────┘    │  ── one per bot │
-                                    │  • raw TCP via  │
-                                    │    cloudflare:  │
-                                    │    sockets      │
-                                    │  • DH handshake │
-                                    │  • bot login    │
-                                    │  • DC migration │
-                                    │  • 1 MiB chunk  │
-                                    │    scheduling   │
-                                    │  • AES-encrypted│
-                                    │    session      │
-                                    │    persistence  │
-                                    └───────┬─────────┘
-                                            │ MTProto 2.0 (abridged, TCP :443)
-                                    ┌───────▼─────────┐
-                                    │ Telegram DCs    │
-                                    └─────────────────┘
+Open a download link
+  Browser -> Cloudflare Worker -> session Durable Object -> Telegram MTProto
+  Browser <- Cloudflare Worker <- streamed file bytes
 ```
 
-Key properties:
+The webhook extracts the `file_id` and replies without reading the file contents. The download handler decodes the ID, validates the requested range, and streams bytes from Telegram. A session Durable Object manages Telegram authorization and caches file sizes. A separate Durable Object rate-limits downloads. Files are fetched on demand. Cloudflare Durable Object storage holds session state, file metadata, and rate-limit counters.
 
-* **One session manager per bot** (`TelegramSessionManager` Durable Object):
-  a single MTProto session is established once and reused for every HTTP
-  request — never per-request Telegram logins.
-* **Downloads stream**: each active download keeps ~one 1 MiB chunk in
-  flight (`ReadableStream` pull model), so memory is bounded no matter the
-  file size. Nothing is ever buffered whole.
-* **Sessions persist encrypted** (AES-256-GCM with `SESSION_ENCRYPTION_KEY`)
-  in Durable Object storage: authorization keys never touch storage or logs
-  in plaintext, and DO eviction/redeploy does not force a re-login.
-* **Pinned layer 238** schema subset; every constructor id was extracted from
-  the official TDLib schema — see `src/mtproto/schema.ts` and RESEARCH.md.
-* **Uploader bot built in** (optional; see "Uploader bot" below): Telegram
-  POSTs message updates to `POST /webhook` on this same Worker, and the bot
-  replies with `https://<this-domain>/<file_id>` links — the exact URL shape
-  the download path serves. Same bot token end to end, so the file_ids the
-  bot hands out are the ones the MTProto session can download.
+**Treat each download link as a secret.** Anyone with the link can try to download the file. The link can stop working when Telegram expires the embedded file reference. Send the file to the bot again to obtain a fresh link.
 
-## What the service can and cannot do
+## Deploy to Cloudflare
 
-**Can** (all through a bare `file_id`):
-* Photos, thumbnails, profile photos, documents, videos, voice notes, audio,
-  animations, stickers, video notes, wallpapers, ringtones — every Bot API
-  `file_id` v4 format (and older v2/v3 bodies for documents).
-* Files of any size Telegram permits bots to fetch (the Bot API HTTP endpoint
-  caps downloads at 20 MB; that limit lives in the Bot API server, not in
-  MTProto — see RESEARCH.md §1). 64-bit-safe offsets; Range requests work.
-* HTTP `HEAD`, `Range` (single range), `206`, `Content-Range`, `ETag`,
-  `Content-Length`, `Accept-Ranges`, safe `Content-Disposition`.
+### 1. Get the prerequisites
 
-**Cannot** (documented, returned as explicit machine-readable errors — never
-silently faked):
-* `410 file_reference_expired` — the reference embedded in the file_id has
-  expired. Refreshing requires the message object that contained the file,
-  which a bare `file_id` does not carry (RESEARCH.md §5.5). Get a fresh
-  `file_id` from the Bot API.
-* `502 cdn_redirect_unsupported` — Telegram insisted on a CDN download for
-  this file (rare for bot-owned files).
-* `400/415` for `file_unique_id` values, encrypted/secure/temp files, web
-  (URL) locations, and unknown-version ids.
-* The original filename is not part of the `file_id` encoding; we synthesize
-  a type-based name, and you may pass `?filename=` (sanitized + RFC 5987
-  encoded).
+- Node.js 24 LTS and npm. Node.js 22.19 or newer in the 22.x line also works.
+- A Cloudflare account with Workers and Durable Objects enabled.
+- A Telegram bot token from [@BotFather](https://t.me/BotFather).
+- An app `api_id` and `api_hash` from **API development tools** at [my.telegram.org](https://my.telegram.org/).
 
-**Security note:** anyone who knows a `file_id` can download that file
-through this service. Telegram file ids are long unguessable capability
-strings, but treat every `file_id` you log or share as a download URL for the
-underlying file. Details in [SECURITY.md](./SECURITY.md).
-
----
-
-## Prerequisites
-
-1. **Cloudflare Workers account** — the default configuration deploys on Free.
-   Session Durable Objects have a default CPU budget of 30 seconds per invocation.
-   For large downloads that exceed that budget, use Workers Paid and set
-   `limits.cpu_ms` in `wrangler.jsonc` up to `300000`.
-2. **Node.js ≥ 20** and npm.
-3. **A Telegram bot** — talk to [@BotFather](https://t.me/BotFather),
-   `/newbot`, copy the token.
-4. **Telegram API credentials** — log in at
-   [my.telegram.org](https://my.telegram.org) → *API development tools* →
-   create an app → copy `api_id` and `api_hash`. (These identify your
-   application; the bot logs in with the token, no phone number involved.)
-5. **A file_id to download** — the file must be one the *bot* can access: send
-   any file to the bot (or to a chat the bot is in) and read the `file_id`
-   from the Bot API update/payload.
-
-## Setup
-
-```bash
-git clone <this-repo> telegram-mtproto-file-downloader
-cd telegram-mtproto-file-downloader
-npm install
+```sh
+git clone https://github.com/MohammadrezaAmani/telegram-mtproto-downloader.git
+cd telegram-mtproto-downloader
+npm ci
 npx wrangler login
 ```
 
-Create the four required secrets (stored in Cloudflare, never in git):
+### 2. Create the Worker and add its secrets
 
-```bash
-npx wrangler secret put TELEGRAM_BOT_TOKEN     # paste the @BotFather token
-npx wrangler secret put TELEGRAM_API_ID         # e.g. 1234567
-npx wrangler secret put TELEGRAM_API_HASH       # 32 hex chars
-npx wrangler secret put SESSION_ENCRYPTION_KEY  # generate: node scripts/gen-session-key.mjs
+```sh
+npm run deploy
 ```
 
-Optional:
+Save the HTTPS origin printed by Wrangler. Use its `workers.dev` origin or attach a custom domain to the Worker through **Settings → Domains & Routes** in Cloudflare.
 
-```bash
-npx wrangler secret put DIAGNOSTICS_TOKEN       # enables /diagnostics (see below)
-```
+Set the following secrets by pasting values into the Wrangler prompts:
 
-Non-secret tunables live in `wrangler.jsonc` under `vars` (see table below).
+```sh
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_API_ID
+npx wrangler secret put TELEGRAM_API_HASH
 
-## Run the feasibility PoC first (recommended)
+node scripts/gen-session-key.mjs
+npx wrangler secret put SESSION_ENCRYPTION_KEY
 
-The repository ships the §3 proof-of-concept as its own Worker:
-
-```bash
-cp .dev.vars.example .dev.vars       # fill in your real credentials
-npx wrangler secret put POC_FILE_ID -c poc/wrangler.jsonc   # or put it in .dev.vars
-npm run dev:poc                      # local workerd, real Telegram TCP
-# open http://127.0.0.1:8787/poc
-```
-
-`GET /poc` runs, against production Telegram: TCP socket → DH handshake →
-`auth.importBotAuthorization` (with `USER_MIGRATE` following) → `file_id`
-decode → `InputFileLocation` construction → `upload.getFile` → first-chunk
-SHA-256. Every step is timed and reported; failures say exactly which step
-broke. Deploy it with `npm run deploy:poc` to prove production-Cloudflare
-TCP connectivity before deploying the main worker.
-
-## Deploy
-
-```bash
-npm run deploy          # wrangler deploy (production)
-```
-
-Attach a custom domain in the Cloudflare dashboard (Workers → your worker →
-*Settings → Domains & Routes*) or use the `workers.dev` URL. No route
-rewrites are needed — the file id is the first path segment.
-
-## Configuration reference
-
-Secrets (`wrangler secret put`, never in code):
-
-| Name | Meaning |
-|---|---|
-| `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather |
-| `TELEGRAM_API_ID` | `api_id` from my.telegram.org |
-| `TELEGRAM_API_HASH` | `api_hash` from my.telegram.org |
-| `SESSION_ENCRYPTION_KEY` | base64 of 32 random bytes; encrypts MTProto session state at rest |
-| `DIAGNOSTICS_TOKEN` (optional) | bearer token required by `/diagnostics` |
-
-Vars (`wrangler.jsonc`, non-secret):
-
-| Name | Default | Meaning |
-|---|---|---|
-| `MAX_CONCURRENT_DOWNLOADS` | `8` | simultaneous streams per session manager |
-| `MAX_FILE_SIZE_MB` | `4000` | refuse larger files early |
-| `RATE_LIMIT_RPM` | `60` | requests per IP per minute (0 disables) |
-| `RATE_LIMIT_BYTES_PER_MIN` | `268435456` | bytes per IP per minute (0 disables) |
-| `DIAGNOSTICS_ENABLED` | `false` | also needs `DIAGNOSTICS_TOKEN` + bearer header |
-| `DEFAULT_CACHE_CONTROL` | `private, max-age=0` | emitted on file responses |
-| `SESSION_DO_SHARDS` | `1` | >1 creates additional independent session managers |
-
-## Using the service
-
-```bash
-# metadata only (probe does a bounded binary search for the size, then caches it)
-curl -I https://dl.example.com/AgACAgIAAxkBAAK...
-
-# full download
-curl -O https://dl.example.com/AgACAgIAAxkBAAK...
-
-# ranges work on any tool
-curl -r 1000000-1999999 -o part.bin https://dl.example.com/AgACAgIAAxkBAAK...
-curl -r -5000 https://dl.example.com/AgACAgIAAxkBAAK...      # last 5000 bytes
-curl -H 'Range: bytes=0-1023' https://dl.example.com/<FILE_ID>
-
-# optional nicer filename (sanitized; RFC 5987 encoded)
-curl -OJ 'https://dl.example.com/<FILE_ID>?filename=report.pdf'
-```
-
-Response headers on success: `Content-Type` (from Telegram's per-file type
-hint when available, else a sensible mapping), `Content-Length`,
-`Accept-Ranges: bytes`, `ETag`, `Content-Disposition`,
-`Cache-Control` (configurable), `Content-Range` on `206`.
-
-Errors are always `application/json` with `{ "error": "<stable-code>", "message": "..." }`
-and an appropriate status (`400/410/413/415/416/429/502/503`).
-
-`GET /health` returns `{"status":"ok"}` with no internals; `GET /diagnostics`
-requires `DIAGNOSTICS_ENABLED=true`, a `DIAGNOSTICS_TOKEN` secret, and an
-`Authorization: Bearer <token>` header, and returns counters only — never
-credentials, session material, or DC addresses.
-
-## Uploader bot: send a file in Telegram, get a link back
-
-The same Worker also runs the *other half* of the flow: a small bot that
-replies to files with download links pointing at this same deployment. Send
-your bot a document, photo, video, audio track, voice message, video note or
-sticker in a private chat and it answers with `https://<your-domain>/<file_id>`
-— a URL this same Worker then serves over MTProto, with the same Range support.
-
-Why the same token matters: Bot API `file_id`s are **bound to the bot that
-received the file** — the access hash embedded in them is issued per-bot. The
-downloader logs in as the same bot (`auth.importBotAuthorization` with the
-same `TELEGRAM_BOT_TOKEN`), so the file locations inside the file_ids your
-bot hands out are exactly the ones Telegram will serve. One bot, one token,
-end to end; that is also why a `file_id` obtained through a *different* bot
-will not download from this deployment.
-
-### Enabling it
-
-The bot needs public HTTPS (Telegram pushes updates to a webhook), so enable
-it after deploying:
-
-```bash
-# 1. Generate a webhook secret (Telegram echoes it on every update)
 openssl rand -hex 32
-
-# 2. Bind it in production, and put it in .dev.vars for local runs
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+```
 
-# 3. Deploy, then register the webhook with Telegram
-npm run set-webhook -- https://dl.example.com
+Keep the session key stable across deployments so the Worker can read existing session records. Wrangler applies updates from `secret put` to the Worker. Store secret values in Cloudflare bindings and keep local copies in the ignored `.dev.vars` file. [Cloudflare Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
 
-# inspect the registration at any time
+### 3. Register the Telegram webhook
+
+Copy the template into a new local file:
+
+```sh
+cp -n .dev.vars.example .dev.vars
+chmod 600 .dev.vars
+```
+
+Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` in `.dev.vars` to the same values bound to the Worker. The registration script also accepts these values through its environment.
+
+```sh
+npm run set-webhook -- https://your-worker.your-subdomain.workers.dev
 npm run set-webhook -- --info
+curl -fsS https://your-worker.your-subdomain.workers.dev/health
 ```
 
-Now open Telegram, send your bot a file, and it replies:
+Telegram allows one webhook URL per bot. Registering this URL replaces the previous webhook. Send `/start` and then a small test file to your bot. Open the link it returns and confirm that the downloaded file matches.
 
-```text
-report.pdf (2.4 MB)
+### GitHub Actions
 
-https://dl.example.com/BQACAgIAAx0AAgAD-random-file-id-xyz123?filename=report.pdf
+**CI** runs on pushes to `main` or `develop` and on pull requests. It installs the locked dependencies, type-checks and lints the project, runs deterministic tests, and checks the Wrangler bundle. You can manually run CI with the live Telegram handshake tests enabled.
 
-Anyone with this link can download the file. If it starts returning HTTP
-410, Telegram has expired the file reference — send me the file again for a
-fresh link.
+**Deploy** is a manual workflow for `main`. Complete the first Cloudflare deployment and bind the Telegram secrets before using it. In GitHub, add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` under **Settings → Secrets and variables → Actions**. Use an account-scoped Cloudflare API token with permission to deploy the Worker. Then run **Actions → Deploy → Run workflow** on `main`. The workflow checks the required Worker secret names before publishing.
+
+## HTTP API
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /<FILE_ID>` | Downloads the file. Returns `200 OK`, or `206 Partial Content` for a valid byte range. |
+| `HEAD /<FILE_ID>` | Returns download headers, including the file size. |
+| `POST /webhook` | Accepts Telegram updates authenticated with the configured webhook secret. |
+| `GET /health` | Returns liveness JSON with the service version. |
+| `GET /diagnostics` | Returns session-manager counters when enabled and authenticated. |
+
+Replace the placeholders before running these examples:
+
+```sh
+ORIGIN='https://your-worker.your-subdomain.workers.dev'
+FILE_ID='your-file-id'
+
+curl -I "$ORIGIN/$FILE_ID"
+curl -fOJ "$ORIGIN/$FILE_ID?filename=report.pdf"
+curl -f -r 0-1023 -o first-kib.bin "$ORIGIN/$FILE_ID"
+curl -f -C - -o download.bin "$ORIGIN/$FILE_ID"
 ```
 
-Notes and limits:
+The optional `filename` query parameter sets the suggested local filename. File responses are sent as attachments. The Worker accepts open-ended and suffix ranges as well as explicit start/end offsets.
 
-* `/webhook` is a reserved path on the download domain. Real file ids are
-  base64url and never that string, and file downloads are GET/HEAD only, so
-  there is no collision.
-* Replies are delivered with the plain Bot API `sendMessage` to the chat the
-  file arrived in (works for groups too, if the bot may post there). Link
-  previews are disabled so Telegram's previewer never fetches our download
-  URLs.
-* The webhook is authenticated by the `X-Telegram-Bot-Api-Secret-Token`
-  header, compared in constant time; the bot token is used only in the
-  outbound Bot API call and never appears in responses or logs.
-* If delivering a reply fails, the worker answers Telegram with `5xx`, which
-  makes Telegram redeliver the update — the reply is retried, and a rare
-  duplicate reply is possible (update-id dedup is not implemented).
-* Update kinds the bot does not act on (edited messages, callback queries)
-  are acknowledged with `200` so Telegram does not redeliver them.
+## Configuration
 
-## Local development & testing
+### Worker secrets
 
-```bash
-npm run dev            # wrangler dev (needs .dev.vars for real requests)
-npm run typecheck      # tsc --noEmit
-npm run lint           # eslint
-npm test               # everything runnable in this environment
+| Name | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot API replies and MTProto bot authorization. |
+| `TELEGRAM_API_ID` | Telegram application ID. |
+| `TELEGRAM_API_HASH` | Telegram application hash. |
+| `SESSION_ENCRYPTION_KEY` | Base64-encoded random 32-byte key for encrypted session storage. |
+| `TELEGRAM_WEBHOOK_SECRET` | Shared secret for Telegram's `X-Telegram-Bot-Api-Secret-Token` header. Required for the bot webhook. |
+| `DIAGNOSTICS_TOKEN` | Optional bearer token for diagnostics. |
+
+### Wrangler variables
+
+| Name | Default | Purpose |
+| --- | --- | --- |
+| `MAX_CONCURRENT_DOWNLOADS` | `8` | Maximum active download streams per session manager. |
+| `MAX_FILE_SIZE_MB` | `4000` | Maximum file size in MiB. |
+| `RATE_LIMIT_RPM` | `60` | Download requests per IP per minute. Set to `0` to disable this bucket. |
+| `RATE_LIMIT_BYTES_PER_MIN` | `268435456` | Refill capacity for the approximate per-IP byte bucket. Set to `0` to disable this bucket. |
+| `DIAGNOSTICS_ENABLED` | `false` | Enables diagnostics when `DIAGNOSTICS_TOKEN` is set. |
+| `DEFAULT_CACHE_CONTROL` | `private, max-age=0` | Cache policy for downloads. |
+| `SESSION_DO_SHARDS` | `1` | Reserved for future sharding. Current requests use shard zero. |
+
+To enable diagnostics, set `DIAGNOSTICS_ENABLED` to `true`, configure `DIAGNOSTICS_TOKEN` in Wrangler, and redeploy. Pass the token in an `Authorization: Bearer …` header.
+
+## Local development and tests
+
+Use `.dev.vars.example` as a template. Fill in the four MTProto secrets for local downloads and add the webhook secret when testing Telegram updates.
+
+```sh
+npm ci
+npm run dev
+npm run check
+npm test
+npm run deploy:dry
 ```
 
-The test suite runs **inside the real workerd runtime** via the Cloudflare
-Vitest plugin (real `cloudflare:sockets`, real Durable Objects), in three
-tiers:
+| Command | Scope |
+| --- | --- |
+| `npm run test:unit` | Protocol, file ID, range, download, and bot unit tests. |
+| `npm run test:worker` | HTTP and webhook tests in the Workers runtime. |
+| `npm run test:live` | Live Telegram handshake and RPC connectivity tests. Requires outbound TCP to Telegram. |
+| `npm run test:live-credentialed` | Real MTProto bot login and download tests. Requires local secrets and same-bot fixture IDs for download cases. |
+| `npm run dev:poc` | Standalone connectivity probe in [poc/](poc/). |
 
-1. **Unit** (`tests/unit/`): AES-256/IGE against NIST FIPS-197 vectors, an
-   OpenSSL ECB oracle and the independent `@cryptography/aes` IGE oracle;
-   DH math, Pollard rho, abridged framing, TL codec, `file_id` codec
-   round-trips, Range parsing, header hygiene, error mapping.
-2. **Live, credential-free** (`tests/integration/01-handshake.live.test.ts`):
-   performs the full anonymous MTProto handshake plus an encrypted-session
-   RPC round trip against **production Telegram DC2** — no secrets needed.
-   This is the project's wire-correctness gate.
-3. **Live, credentialed** (`tests/worker/live-download.credentialed.test.ts`):
-   real bot login through the Durable Object, real `upload.getFile` of
-   fixture files (~1 MiB / ~20 MiB / ~100 MiB), full/range/resume/concurrent
-   downloads, cancellation, invalid ranges. Skipped automatically when
-   secrets are absent — **run these yourself with a real bot before relying
-   on the service** (CI runs them when the repo has the secrets configured).
+For the credentialed tests, use a test bot and send it disposable files. Copy their raw `file_id` values from its links into `TEST_FILE_ID_1MB`, `TEST_FILE_ID_20MB`, and `TEST_FILE_ID_100MB` in `.dev.vars` as available. Missing fixture IDs skip their corresponding download tests. The hosted Bot API can reject oversized fixture uploads, so send large fixtures using a Telegram client.
 
-### Testing with a real bot (recommended once, ~10 minutes)
+### Project layout
 
-```bash
-# 1. Let the bot post to some chat of yours (send it /start first)
-export TELEGRAM_BOT_TOKEN="123:abc..."
-export CHAT_ID="123456789"
-
-# 2. Upload fixtures + print TEST_FILE_ID_* lines
-npm run fixtures
-
-# 3. Merge into .dev.vars with your other secrets, then:
-npx vitest run tests/worker/live-download.credentialed.test.ts
-```
-
-Fixtures are files the **bot itself** uploaded, so the resulting `file_id`s
-are always valid for your bot. Regenerate them if Telegram reports
-`file_reference_expired` for old ones.
-
-## Performance and limits (measured and documented, not invented)
-
-* **Throughput**: bounded by pure-TS AES-256-IGE and per-DC socket concurrency.
-  The Worker streams large files in parts of up to 128 MiB so each part has
-  its own Durable Object CPU budget.
-* **Memory**: ~1–2 MiB per active download (one 1 MiB chunk in flight plus
-  overhead), against the 128 MiB isolate budget; the DO bounds concurrency.
-* **File size ceiling**: 64-bit offsets throughout; the config default
-  (`MAX_FILE_SIZE_MB=4000`) matches TDLib's own cap. The *practically
-  verified* ceiling is whatever your fixtures prove — start conservative.
-* **First request latency**: the first `file_id` for a file triggers a size
-  probe using 4 KiB samples. Subsequent requests reuse the cached size.
-* **Telegram-side rate limits** (`FLOOD_WAIT`) map to HTTP 429 with
-  `Retry-After`. We do not promise throughput beyond what Telegram allows.
+| Path | Contents |
+| --- | --- |
+| [`src/index.ts`](src/index.ts) and [`src/http/`](src/http/) | HTTP routing, file responses, range handling, and download streaming. |
+| [`src/bot/`](src/bot/) | Webhook authentication, update parsing, and bot replies. |
+| [`src/do/`](src/do/) | Session management, encrypted storage, and rate limiting. |
+| [`src/fileid/`](src/fileid/) | Telegram Bot API file ID decoding. |
+| [`src/mtproto/`](src/mtproto/) and [`src/telegram/`](src/telegram/) | MTProto transport, Telegram authorization, and file RPCs. |
+| [`tests/`](tests/) | Unit, Worker, and live integration tests. |
 
 ## Troubleshooting
 
-| Symptom | Cause → fix |
-|---|---|
-| Deploy fails: `CPU limits are not supported for the Free plan [code: 100328]` | Remove the `limits.cpu_ms` override to deploy with the default CPU budgets. Workers Paid supports a custom CPU budget for larger downloads. |
-| `503 service_unconfigured` | Secrets missing → `npx wrangler secret put ...` for all four names |
-| `410 file_reference_expired` | The file_id is old → fetch a fresh one from the Bot API (we cannot refresh it from a bare file_id by design) |
-| `429` with `Retry-After` | Telegram flood limit or our per-IP limiter → wait, or raise `RATE_LIMIT_*` |
-| `400 file_id_invalid` | Not a Bot API file_id (e.g. a `file_unique_id`), or truncated |
-| `415 file_id_unsupported` | Encrypted/secure/temp/web locations can't be fetched via MTProto by design |
-| `416 range_not_satisfiable` | Range starts past EOF → check `Content-Length` via HEAD first |
-| `502 cdn_redirect_unsupported` | Telegram wants this file from a CDN DC (rare for bot files) |
-| Handshake tests fail in CI | Outbound TCP to Telegram IPs is blocked on that runner — check the network allowlist |
-| Downloads truncated mid-stream | DO eviction or client drop → resume with `Range`; the service fully supports it |
+| Symptom | What to check |
+| --- | --- |
+| Wrangler error `100328` on Workers Free | Remove any custom `limits.cpu_ms` override from Wrangler. The default configuration uses Cloudflare's default CPU limits. |
+| `503 service_unconfigured` | Check the required MTProto secret names with `npx wrangler secret list`. |
+| The bot receives messages but does not reply | Run `npm run set-webhook -- --info` and check the URL, pending updates, and last delivery error. Confirm the local webhook secret matches the Worker binding. |
+| Telegram cannot resolve the webhook hostname | Verify the hostname and HTTPS route first. If DNS still fails at registration, Telegram supports the `setWebhook` `ip_address` option. Update a pinned address if the endpoint moves. |
+| `400 file_id_invalid` or `file_id_version` | Use a full `file_id` from the same bot and check that the link was copied intact. A `file_unique_id` is an identity value for deduplication. |
+| `410 file_reference_expired` | Send the file to the bot again for a new link. |
+| `416 range_not_satisfiable` | Use `HEAD` to check the file size and request a range within it. |
+| `429 rate_limited` or `flood_wait` | Wait for the interval in `Retry-After` before retrying. |
+| A download stops partway through | Resume with a byte range. If the file reference has expired, get a new link first. |
 
-## Cost considerations (Cloudflare pricing as of writing)
+Cloudflare limits, quotas, and pricing depend on the plan. [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [Durable Object limits](https://developers.cloudflare.com/durable-objects/platform/limits/) · [Telegram Bot API](https://core.telegram.org/bots/api)
 
-* Workers Paid: ~$5/mo + request/CPU usage. Streaming 100 GB ≈ 100M requests
-  is *not* the model — expect the notable cost driver to be **CPU time**
-  (gradients by class) and **Durable Object duration** (open sockets bill
-  duration up to 15 min per connection) — keep `MAX_CONCURRENT_DOWNLOADS`
-  modest and enable fewer, larger requests rather than many tiny ranged ones.
-* DO storage: session state is a few KiB; the permanent per-file size cache
-  is ~100 bytes/file. Negligible until millions of distinct files.
-* Egress from Workers is free — the traffic that matters is *inbound to the
-  client*, which Cloudflare does not bill per-byte for Workers.
+## Security and license
 
-## Security model
+See [SECURITY.md](SECURITY.md) for credential handling, public-link semantics, and operational considerations. [RESEARCH.md](RESEARCH.md) records the project's protocol notes.
 
-See [SECURITY.md](./SECURITY.md). Highlights: token/API secrets stay in
-Cloudflare Secret Store; authorization keys are encrypted at rest; the public
-endpoint exposes zero Telegram internals (no DC addresses, no token fragments,
-no session data); every input is charset- and length-validated; errors are
-stable Problem-JSON codes; a public file_id endpoint is by definition a
-capability URL — protect file_ids accordingly.
-
-## License
-
-MIT — see [LICENSE](./LICENSE).
+Released under the [MIT License](LICENSE).
