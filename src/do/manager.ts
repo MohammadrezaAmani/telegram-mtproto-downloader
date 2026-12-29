@@ -511,18 +511,17 @@ export class TelegramSessionManager {
           if (e instanceof CdnRedirectError) this.counters.cdnRedirects++;
           throw e;
         }
-        const transient = e instanceof TransportClosedError || isTransientRpcError(e) || (
+        const upstreamTimeout = isTransientRpcError(e);
+        const reconnect = e instanceof TransportClosedError || (
           e instanceof RpcError && (e.code === 504 || e.telegramMessage === 'bad_msg_notification 32')
         );
-        if (transient) {
+        if (!reconnect && !upstreamTimeout) throw e;
+        if (reconnect && !upstreamTimeout) {
           const dead = this.connections.get(dc);
           dead?.close();
           this.connections.delete(dc);
-          // Brief pause before reconnecting.
-          await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
-          continue;
         }
-        throw e;
+        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
       }
     }
     throw new RpcError(502, `chunk fetch failed after retries: ${lastError?.message ?? 'unknown'}`);

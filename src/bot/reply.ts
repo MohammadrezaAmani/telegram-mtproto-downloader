@@ -132,14 +132,14 @@ function extractFile(message: Json): ExtractedFile | null {
 }
 
 const KIND_LABEL: Record<FileKind, string> = {
-  document: 'document',
-  photo: 'photo',
-  video: 'video',
-  audio: 'audio',
-  voice: 'voice message',
-  video_note: 'video note',
-  animation: 'animation',
-  sticker: 'sticker',
+  document: 'فایل',
+  photo: 'عکس',
+  video: 'ویدیو',
+  audio: 'فایل صوتی',
+  voice: 'پیام صوتی',
+  video_note: 'پیام ویدیویی',
+  animation: 'انیمیشن',
+  sticker: 'استیکر',
 };
 
 /** Compose the download URL on this deployment for an extracted file. */
@@ -162,47 +162,15 @@ export function formatBytes(n: number): string {
   return `${(mb / 1024).toFixed(1)} GB`;
 }
 
-const HELP_TEXT = [
-  'Send me any file — a document, photo, video, audio track, voice message,',
-  'video note or sticker — and I\u2019ll reply with a direct download link served',
-  'by this deployment.',
-  '',
-  'Anyone with a link can download that file. If a link starts returning',
-  'HTTP 410, Telegram has expired the file reference — send me the file',
-  'again for a fresh link.',
-].join('\n');
-
-const HINT_TEXT =
-  'I turn files into download links. Send me a document, photo, video, audio track, voice message or sticker.';
-
-function isCommand(text: string | null, name: string): boolean {
-  return text !== null && (text === `/${name}` || text.startsWith(`/${name}@`));
-}
+const HELP_TEXT = 'عکس، ویدیو، ویس یا فایل بفرست تا لینک مستقیم دانلود بگیری.';
 
 /** Build the reply text for a parsed update. */
 export function buildReplyText(origin: string, parsed: ParsedUpdate): string {
   const file = parsed.file;
-  if (file !== null) {
-    const label =
-      file.fileName !== null
-        ? file.fileSizeBytes !== null
-          ? `${file.fileName} (${formatBytes(file.fileSizeBytes)})`
-          : file.fileName
-        : file.fileSizeBytes !== null
-          ? `${KIND_LABEL[file.kind]} (${formatBytes(file.fileSizeBytes)})`
-          : KIND_LABEL[file.kind];
-    return [
-      label,
-      '',
-      buildLink(origin, file),
-      '',
-      'Anyone with this link can download the file. If it starts returning',
-      'HTTP 410, Telegram has expired the file reference — send me the file',
-      'again for a fresh link.',
-    ].join('\n');
-  }
-  if (isCommand(parsed.text, 'start') || isCommand(parsed.text, 'help')) {
-    return HELP_TEXT;
-  }
-  return HINT_TEXT;
+  if (file === null) return HELP_TEXT;
+
+  const displayName = file.kind === 'photo' ? null : file.fileName?.replace(/\s+/g, ' ').trim();
+  const label = displayName || KIND_LABEL[file.kind];
+  const size = file.fileSizeBytes === null ? '' : ` (${formatBytes(file.fileSizeBytes)})`;
+  return `⬇️ ${label}${size}\n\n${buildLink(origin, file)}`;
 }

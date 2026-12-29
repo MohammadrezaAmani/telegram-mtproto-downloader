@@ -66,10 +66,7 @@ export function parseRpcError(code: number, message: string): RpcError {
   return new RpcError(code, message);
 }
 
-/** True when the error means "retry on the same session shortly". */
+/** A timeout returned by Telegram can be retried on the same connection. */
 export function isTransientRpcError(e: unknown): boolean {
-  if (!(e instanceof RpcError)) return false;
-  // 500 TIMEOUT, -404 (handshake restart), 420 non-flood races are rare;
-  // only a small set is retried automatically.
-  return e.telegramMessage.toUpperCase() === 'TIMEOUT' && e.code === 500;
+  return e instanceof RpcError && e.telegramMessage.toUpperCase() === 'TIMEOUT';
 }

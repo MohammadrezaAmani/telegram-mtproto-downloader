@@ -187,38 +187,25 @@ describe('buildLink / buildReplyText', () => {
     expect(() => buildLink(ORIGIN, { ...file, fileId: '' })).toThrow();
   });
 
-  test('file reply contains label, size, link and the 410 note', () => {
+  test('file reply contains only the filename, size, and link', () => {
     const parsed = parseUpdate(documentUpdate())!;
-    const text = buildReplyText(ORIGIN, parsed);
-    expect(text).toContain('report.pdf (2.4 MB)');
-    expect(text).toContain(`${ORIGIN}/BQACAgIAAx0AAgAD-random-file-id-xyz123?filename=report.pdf`);
-    expect(text).toContain('HTTP 410');
-    expect(text).toContain('Anyone with this link can download the file.');
+    expect(buildReplyText(ORIGIN, parsed)).toBe(
+      `⬇️ report.pdf (2.4 MB)\n\n${ORIGIN}/BQACAgIAAx0AAgAD-random-file-id-xyz123?filename=report.pdf`,
+    );
   });
 
   test('kind label stands in when no filename is known', () => {
     const parsed = parseUpdate({ message: { chat: { id: 1 }, voice: { file_id: 'voice-file-id-00011', file_size: 512 } } })!;
-    const text = buildReplyText(ORIGIN, parsed);
-    expect(text).toContain('voice message (512 B)');
-    expect(text).not.toContain('?filename=');
+    expect(buildReplyText(ORIGIN, parsed)).toBe(`⬇️ پیام صوتی (512 B)\n\n${ORIGIN}/voice-file-id-00011`);
   });
 
-  test('/start and /help (incl. @bot suffix) get the help text', () => {
-    for (const cmd of ['/start', '/help', '/start@MyDownloaderBot']) {
-      const parsed = parseUpdate({ message: { chat: { id: 1 }, text: cmd } })!;
-      const text = buildReplyText(ORIGIN, parsed);
-      expect(text).toContain('Send me any file');
-      expect(text).toContain('HTTP 410');
-      expect(text).not.toContain(ORIGIN);
-    }
-  });
-
-  test('plain text gets the hint, not the help', () => {
-    const parsed = parseUpdate({ message: { chat: { id: 1 }, text: 'hello there' } })!;
-    const text = buildReplyText(ORIGIN, parsed);
-    expect(text).toContain('I turn files into download links.');
-    expect(text).not.toContain('Send me any file');
-  });
+  test.each(['/start', '/help', '/start@MyDownloaderBot', 'hello there'])(
+    '%s gets a short prompt to send a file',
+    (text) => {
+      const parsed = parseUpdate({ message: { chat: { id: 1 }, text } })!;
+      expect(buildReplyText(ORIGIN, parsed)).toBe('عکس، ویدیو، ویس یا فایل بفرست تا لینک مستقیم دانلود بگیری.');
+    },
+  );
 });
 
 describe('formatBytes', () => {

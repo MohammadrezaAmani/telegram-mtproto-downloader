@@ -116,7 +116,7 @@ describe('webhook reply flow (injected sender)', () => {
       captureSender(calls),
     );
     expect(r.status).toBe(200);
-    expect(calls[0]!.text).toContain('Send me any file');
+    expect(calls[0]!.text).toBe('عکس، ویدیو، ویس یا فایل بفرست تا لینک مستقیم دانلود بگیری.');
     expect(calls[0]!.chatId).toBe(9);
   });
 

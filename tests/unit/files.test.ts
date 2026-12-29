@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { RpcError } from '../../src/mtproto/errors';
+import { isTransientRpcError, parseRpcError, RpcError } from '../../src/mtproto/errors';
 import { CHUNK_SIZE, probeFileSize } from '../../src/telegram/files';
 
 describe('Telegram file size probe', () => {
@@ -18,5 +18,13 @@ describe('Telegram file size probe', () => {
   test('propagates OFFSET_INVALID at the start of the file', async () => {
     const error = new RpcError(400, 'OFFSET_INVALID');
     await expect(probeFileSize(async () => { throw error; })).rejects.toBe(error);
+  });
+});
+
+describe('Telegram file RPC retries', () => {
+  test('retries upstream timeouts across RPC status codes', () => {
+    expect(isTransientRpcError(parseRpcError(500, 'TIMEOUT'))).toBe(true);
+    expect(isTransientRpcError(parseRpcError(503, 'Timeout'))).toBe(true);
+    expect(isTransientRpcError(parseRpcError(400, 'FILE_REFERENCE_EXPIRED'))).toBe(false);
   });
 });
